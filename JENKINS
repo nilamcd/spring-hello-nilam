@@ -1,0 +1,53 @@
+pipeline {
+  agent any
+  environment {
+    DOCKER_USER = "YOUR_DOCKERHUB_USER"
+    SOURCE_REPO = "https://github.com/YOUR_GITHUB_USER/spring-hello-yourname.git"
+    MANIFEST_REPO = "https://github.com/YOUR_GITHUB_USER/spring-hello-manifests.git"
+  }
+  stages {
+    stage("Checkout") { steps { git branch: "main", url: env.SOURCE_REPO } }
+    stage("Build and push") {
+      steps {
+        script { env.IMAGE_TAG = "build-${env.BUILD_NUMBER}" }
+        sh 'docker build -t "$DOCKER_USER/spring-hello:$IMAGE_TAG" .'
+        withCredentials([usernamePassword(credentialsId: "dockerhub-creds", usernameVariable: "DH_USER", passwordVariable: "DH_TOKEN")]) {
+          sh 'printf %s "$DH_TOKEN" | docker login -u "$DH_USER" --password-stdin'
+          sh 'docker push "$DOCKER_USER/spring-hello:$IMAGE_TAG"'
+          sh 'docker logout'
+        }
+      }
+    }
+    stage("Update manifest") {
+      steps {
+        withCredentials([usernamePassword(credentialsId: "github-token", usernameVariable: "GH_USER", passwordVariable: "GH_TOKEN")]) {
+          sh '''#!/bin/sh
+set -eu
+set +x
+rm -rf manifests-work
+ASK=$(mktemp)
+trap 'rm -f "$ASK"' EXIT
+cat > "$ASK" <<'END'
+#!/bin/sh
+case "$1" in
+ *Username*) printf %s "$GH_USER";;
+ *Password*) printf %s "$GH_TOKEN";;
+esac
+END
+chmod 700 "$ASK"
+export GIT_ASKPASS="$ASK" GIT_TERMINAL_PROMPT=0
+git clone "$MANIFEST_REPO" manifests-work
+cd manifests-work
+sed -i "s|image: .*spring-hello:.*|image: $DOCKER_USER/spring-hello:$IMAGE_TAG|" deployment.yaml
+grep -q "image: $DOCKER_USER/spring-hello:$IMAGE_TAG" deployment.yaml
+git config user.name "Jenkins GitOps Bot"
+git config user.email "jenkins@example.invalid"
+git add deployment.yaml
+git commit -m "Deploy $IMAGE_TAG"
+git push origin HEAD:main
+'''
+        }
+      }
+    }
+  }
+}
